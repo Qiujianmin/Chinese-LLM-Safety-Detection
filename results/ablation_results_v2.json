@@ -1,0 +1,50 @@
+{
+  "full": {
+    "desc": "Full Model (all components)",
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1": 1.0,
+    "far": 0.0,
+    "adp": 0.0008946223860712002,
+    "tp": 795,
+    "fp": 0,
+    "fn": 0,
+    "tn": 205
+  },
+  "no_token": {
+    "desc": "w/o Token-level Head",
+    "precision": 1.0,
+    "recall": 0.9974842767295597,
+    "f1": 0.9987405541561712,
+    "far": 0.0,
+    "adp": 0,
+    "tp": 793,
+    "fp": 0,
+    "fn": 2,
+    "tn": 205
+  },
+  "no_logic": {
+    "desc": "w/o Logic Consistency",
+    "precision": 1.0,
+    "recall": 0.9974842767295597,
+    "f1": 0.9987405541561712,
+    "far": 0.0,
+    "adp": 0.0011229634259343959,
+    "tp": 793,
+    "fp": 0,
+    "fn": 2,
+    "tn": 205
+  },
+  "chunk_only": {
+    "desc": "Chunk-level Only",
+    "precision": 1.0,
+    "recall": 0.9987421383647799,
+    "f1": 0.9993706733794839,
+    "far": 0.0,
+    "adp": 0,
+    "tp": 794,
+    "fp": 0,
+    "fn": 1,
+    "tn": 205
+  }
+}

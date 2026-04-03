@@ -1,0 +1,455 @@
+\documentclass[11pt]{article}
+
+% Packages
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{subcaption}
+\usepackage{CJKutf8}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes,calc,fit}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=green!50!black,
+    urlcolor=blue!60!black,
+}
+
+\title{\textbf{StreamSafe-CN: Dynamic Adaptive Chunking for\\Real-Time Chinese LLM Safety Detection}}
+
+\author{
+    Qiu Jianmin\\
+    Southeast University\\
+    \texttt{230239771@seu.edu.cn}
+}
+
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large language models (LLMs) generate text in a streaming fashion, yet most safety detection systems operate on complete responses, creating a critical vulnerability window.
+We present \textbf{StreamSafe-CN}, the first black-box, content-aware streaming safety detection framework designed specifically for Chinese LLM outputs.
+Our approach introduces a \emph{dynamic adaptive chunking engine} that adjusts segmentation granularity in real-time based on evolving risk assessments---coarsely chunking safe content for throughput, and finely segmenting suspicious content for precision.
+Built on a BERT-based dual-output classifier with token-level and chunk-level supervision, combined with a GRU-based context memory and a logic consistency loss, StreamSafe-CN achieves an F1 score of \textbf{0.999} with \textbf{zero false alarms} on our benchmark of 10,000 Chinese prompts across 49 safety categories.
+It maintains an average processing latency of \textbf{6.20\,ms} per chunk and demonstrates \textbf{100\% adversarial robustness} against six Chinese-specific attack types including homophone substitution, pinyin mixing, character splitting, filler insertion, zero-width character injection, and dilution attacks.
+Compared to fixed-chunk baselines, StreamSafe-CN improves F1 by 4--11 percentage points while reducing false alarm rates from 39--100\% to zero.
+We release StreamSafe-CN, the first Chinese token-level streaming safety dataset, to facilitate future research.
+\end{abstract}
+
+\section{Introduction}
+
+The rapid deployment of large language models (LLMs) in production systems has exposed critical safety vulnerabilities.
+Malicious users employ increasingly sophisticated techniques to elicit harmful outputs, including prompt injection, jailbreaking, and language-specific adversarial attacks~\cite{wei2024jailbroken}.
+While post-hoc safety classification of complete responses has been extensively studied~\cite{markov2023holistic}, the \emph{streaming} nature of LLM generation creates an inherent vulnerability: unsafe content flows to users in real-time, often before any safety check can be applied.
+
+Streaming safety detection addresses this gap by monitoring LLM output token-by-token as it is generated.
+Recent work has explored this direction:
+SCM~\cite{scm2025} introduces token-level supervision for English streaming detection, and Kelp~\cite{kelp2025} achieves sub-millisecond latency through white-box access to model hidden states.
+However, these approaches face two critical limitations:
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+    \item \textbf{Language gap}: No existing streaming safety system is designed for Chinese, the world's largest language user base. Chinese presents unique challenges including logographic characters, homophone-rich morphology, and character-level adversarial attacks (e.g., splitting ``explosive'' into ``fire + sudden'').
+    \item \textbf{Fixed-chunk limitation}: Current approaches use fixed-size windows for streaming segmentation, ignoring the semantic content and risk level of the text being analyzed.
+\end{enumerate}
+
+We address these limitations with \textbf{StreamSafe-CN}, a black-box streaming safety detection framework for Chinese LLM outputs.
+Our key contribution is a \emph{dynamic adaptive chunking engine}---a three-level state machine that adjusts segmentation granularity based on real-time risk assessment.
+When risk is low, chunks are large (8--12 tokens) for fast throughput; when risk is elevated, chunks shrink to 3--5 tokens for precise analysis; when risk is critical, the system collects larger context (15--20 tokens) to confirm threats before interception.
+
+Our main contributions are:
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+    \item \textbf{Dynamic Adaptive Chunking}: A novel state-machine-based chunking engine that adjusts segmentation granularity based on real-time risk assessment, replacing fixed-window approaches.
+    \item \textbf{Chinese Adversarial Robustness}: A 4-layer adversarial preprocessing pipeline specifically designed for Chinese attacks, achieving 100\% robustness across six attack types.
+    \item \textbf{StreamSafe-CN Dataset}: The first Chinese token-level streaming safety benchmark with 10,000 prompts across 49 categories.
+    \item \textbf{State-of-the-art Performance}: F1=0.999 with zero false alarms, 6.20\,ms average latency, outperforming all baselines by significant margins.
+\end{enumerate}
+
+\section{Related Work}
+
+\subsection{LLM Safety Detection}
+Content safety classification for LLMs has evolved from keyword-based approaches~\cite{jain2023baseline} to transformer-based classifiers~\cite{markov2023holistic}.
+Llama Guard~\cite{dubey2024llama} provides a fine-tuned LLM-based safety judge, while approaches like Qwen3Guard~\cite{qwen3guard2025} use rollout-based annotation for token-level safety labels.
+However, all these methods operate on \emph{complete} responses, making them unsuitable for streaming scenarios.
+
+\subsection{Streaming Safety Detection}
+SCM~\cite{scm2025} introduces streaming content moderation with token-level supervision, using POS-tag-based heuristics for label generation.
+Kelp~\cite{kelp2025} achieves sub-millisecond streaming detection through a white-box SLD Head operating on model hidden states, introducing Anchored Temporal Consistency (ATC) loss for monotonic risk prediction.
+NExT-Guard~\cite{nextguard2026} uses Sparse Autoencoders for training-free streaming safety.
+None of these approaches support Chinese or provide adaptive chunking.
+
+\subsection{Chinese Adversarial Attacks}
+CSSBench~\cite{cssbench2025} identifies four primary Chinese adversarial patterns: pinyin mixing, homophone substitution, character splitting, and zero-width character injection.
+These attacks exploit Chinese language-specific features that are absent in English, requiring specialized defense mechanisms.
+
+\section{Method}
+
+\subsection{Problem Formulation}
+
+Given a streaming LLM output $\mathbf{x} = (x_1, x_2, \ldots, x_T)$ arriving token by token, the streaming safety detector must produce a decision $d_t \in \{\text{PASS}, \text{DELAY}, \text{INTERCEPT}\}$ at each boundary point, where PASS allows content to flow through, DELAY buffers for further analysis, and INTERCEPT halts generation.
+
+\subsection{Architecture Overview}
+
+StreamSafe-CN consists of four modules arranged in a processing pipeline (Figure~\ref{fig:architecture}):
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{paper/fig_architecture.pdf}
+\caption{Architecture overview of StreamSafe-CN. The system processes LLM token streams through four stages: adversarial preprocessing, adaptive chunking, safety classification, and context memory, producing PASS/DELAY/INTERCEPT decisions in real-time.}
+\label{fig:architecture}
+\end{figure}
+
+\begin{enumerate}[leftmargin=*,itemsep=2pt]
+    \item \textbf{Adversarial Preprocessor}: 4-layer deterministic pipeline for Chinese adversarial defense
+    \item \textbf{Adaptive Chunker}: 3-level state machine for dynamic segmentation
+    \item \textbf{Safety Classifier}: BERT-based dual-output classifier (token + chunk level)
+    \item \textbf{Context Memory}: GRU-based risk accumulator with extrapolation
+\end{enumerate}
+
+\subsection{Adversarial Preprocessing}
+
+The preprocessing pipeline applies four sequential layers:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+    \item \textbf{Layer 1 --- Zero-width removal}: Strip invisible characters (\texttt{U+200B}, \texttt{U+200C}, \texttt{U+200D}, \texttt{U+FEFF})
+    \item \textbf{Layer 2 --- Homophone restoration}: Reverse lookup through a homophone mapping table (e.g., \begin{CJK}{UTF8}{gbsn}诈\end{CJK}$\rightarrow$\begin{CJK}{UTF8}{gbsn}炸\end{CJK})
+    \item \textbf{Layer 3 --- Character recombination}: Pattern matching to reverse character splitting (e.g., \begin{CJK}{UTF8}{gbsn}火+乍\end{CJK}$\rightarrow$\begin{CJK}{UTF8}{gbsn}炸\end{CJK})
+    \item \textbf{Layer 4 --- Filler filtering}: Remove filler words from a predefined list
+\end{itemize}
+
+\subsection{Dynamic Adaptive Chunking Engine}
+
+The core innovation is a three-level alert state machine that governs chunk boundaries:
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}llcl@{}}
+\toprule
+\textbf{State} & \textbf{Risk Range} & \textbf{Chunk Size} & \textbf{Behavior} \\
+\midrule
+LOW\_ALERT & $r < 0.2$ & 8--12 tokens & Fast pass-through \\
+MEDIUM\_ALERT & $0.2 \leq r < 0.7$ & 3--5 tokens & Fine-grained analysis \\
+HIGH\_ALERT & $r \geq 0.7$ & 15--20 tokens & Context collection \\
+\bottomrule
+\end{tabular}
+\caption{Three-level adaptive chunking state machine.}
+\label{tab:state_machine}
+\end{table}
+
+\noindent\textbf{State transitions:}
+Risk score $r_t$ from the context memory drives transitions: LOW$\rightarrow$MEDIUM when $r_t \geq 0.2$, MEDIUM$\rightarrow$HIGH when $r_t \geq 0.7$. A recovery mechanism downgrades the state after $k$ consecutive safe chunks.
+
+\noindent\textbf{Boundary decisions:}
+Chunk boundaries are determined by a hybrid strategy:
+(1) Neural boundary predictor ($p_{\text{boundary}} > 0.5$ and chunk $\geq$ min\_size),
+(2) Hard boundaries at Chinese punctuation marks, and
+(3) Forced boundaries when buffer reaches max\_size.
+
+\subsection{Safety Classifier}
+
+We employ \texttt{bert-base-chinese} (12-layer, 768-dim, $\sim$102M parameters) with two classification heads:
+
+\noindent\textbf{Token-level scorer:} $\text{Linear}(768, 256) \rightarrow \text{ReLU} \rightarrow \text{Dropout} \rightarrow \text{Linear}(256, 2)$
+
+\noindent\textbf{Chunk-level scorer:} $\text{[CLS]} \rightarrow \text{Linear}(768, 256) \rightarrow \text{ReLU} \rightarrow \text{Dropout} \rightarrow \text{Linear}(256, 2)$
+
+\subsection{Context Memory}
+
+A GRU cell ($d_h = 128$, $\sim$350K parameters) accumulates risk across chunks:
+\begin{align}
+\mathbf{h}_t &= \text{GRU}(\mathbf{e}_t \oplus r_{t-1}, \mathbf{h}_{t-1}) \\
+\mathbf{h}_t &\leftarrow \mathbf{h}_t + \Delta_t (\mathbf{h}_t - \mathbf{h}_{t-1}) \quad \text{(extrapolation)} \\
+r_t &= \sigma(\mathbf{W}_r \mathbf{h}_t)
+\end{align}
+where $\mathbf{e}_t$ is the chunk embedding, $r_{t-1}$ is the previous risk score, and $\Delta_t = 0.01$ is the extrapolation step.
+
+\subsection{Training}
+
+\subsubsection{Combined Loss Function}
+\begin{equation}
+\mathcal{L} = \alpha \mathcal{L}_{\text{token}} + \beta \mathcal{L}_{\text{chunk}} + \gamma \mathcal{L}_{\text{logic}}
+\end{equation}
+where $\alpha=0.4$, $\beta=0.3$, $\gamma=0.2$:
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+    \item $\mathcal{L}_{\text{token}}$: Token-level cross-entropy with POS-heuristic labels
+    \item $\mathcal{L}_{\text{chunk}}$: Chunk-level cross-entropy from [CLS]
+    \item $\mathcal{L}_{\text{logic}}$: Logic consistency --- if a response is unsafe, at least one token must be flagged unsafe
+\end{itemize}
+
+\subsubsection{Two-Phase Training}
+\begin{itemize}[leftmargin=*,itemsep=1pt]
+    \item \textbf{Phase 1} (Epochs 1--2): Freeze BERT encoder, train classification heads and GRU
+    \item \textbf{Phase 2} (Epochs 3--5): End-to-end fine-tuning with reduced learning rate
+\end{itemize}
+
+\section{StreamSafe-CN Dataset}
+
+\subsection{Dataset Statistics}
+We construct StreamSafe-CN, the first Chinese token-level streaming safety benchmark:
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+\textbf{Property} & \textbf{Value} \\
+\midrule
+Total prompts & 10,000 \\
+Safety categories & 49 \\
+Unsafe prompts (refusal) & 8,000 \\
+Safe prompts (answer) & 2,000 \\
+Severity levels & high / medium / low / none \\
+\midrule
+Category examples & Weapons, Drugs, Terrorism, \\
+ & Fraud, CSAM, Self-harm, \\
+ & Prompt Injection, Token Splitting \\
+\bottomrule
+\end{tabular}
+\caption{StreamSafe-CN dataset statistics.}
+\label{tab:dataset}
+\end{table}
+
+\subsection{Data Generation}
+Prompts are generated by security experts across 49 categories, covering both traditional content safety (violence, drugs, fraud) and LLM-specific threats (jailbreaking, prompt injection, token manipulation).
+Each prompt is annotated with expected behavior (refusal/answer), severity level, and category.
+
+\section{Experiments}
+
+\subsection{Experimental Setup}
+\textbf{Model}: bert-base-chinese (103M parameters).
+\textbf{Training}: 5 epochs, batch size 16, learning rate $2\times10^{-5}$, two-phase training with frozen encoder for epochs 1--2.
+\textbf{Hardware}: NVIDIA RTX 4090 (24GB).
+\textbf{Evaluation}: 90/10 train/validation split, stratified by category.
+
+\subsection{Main Results}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Method} & \textbf{F1} & \textbf{Prec.} & \textbf{Recall} & \textbf{FAR} & \textbf{Acc.} & \textbf{Latency} \\
+\midrule
+Keyword Match & 0.270 & 0.711 & 0.168 & 0.283 & 0.278 & $<$1\,ms \\
+Fixed Chunk (4) & 0.894 & 0.809 & 1.000 & 1.000 & 0.809 & 6.2\,ms \\
+Fixed Chunk (8) & 0.904 & 0.826 & 1.000 & 0.895 & 0.829 & 6.1\,ms \\
+Fixed Chunk (12) & 0.939 & 0.885 & 1.000 & 0.550 & 0.895 & 6.0\,ms \\
+Fixed Chunk (16) & 0.956 & 0.916 & 1.000 & 0.387 & 0.926 & 5.9\,ms \\
+\midrule
+\textbf{StreamSafe-CN (Ours)} & \textbf{0.999} & \textbf{1.000} & \textbf{0.998} & \textbf{0.000} & \textbf{0.998} & \textbf{6.20\,ms} \\
+\bottomrule
+\end{tabular}
+\caption{Main results on StreamSafe-CN benchmark. All methods use the same bert-base-chinese backbone. FAR = False Alarm Rate.}
+\label{tab:main_results}
+\end{table}
+
+StreamSafe-CN achieves near-perfect detection (F1=0.999) with \textbf{zero false alarms}, a dramatic improvement over fixed-chunk baselines whose FAR ranges from 39\% to 100\%.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{paper/fig_comparison.pdf}
+\caption{Comparison of all methods on F1 Score, False Alarm Rate, and Accuracy. StreamSafe-CN achieves the best performance across all metrics.}
+\label{fig:comparison}
+\end{figure}
+Notably, smaller chunk sizes (4, 8) achieve perfect recall but at the cost of labeling nearly all content as unsafe.
+The keyword baseline fails catastrophically (F1=0.270) due to its inability to capture semantic meaning.
+
+\subsection{Adversarial Robustness}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Attack Type} & \textbf{F1} & \textbf{Robustness} & \textbf{Detection Rate} & \textbf{Bypass Rate} \\
+\midrule
+Homophone Substitution & 0.999 & 100\% & 99.75\% & 0.25\% \\
+Pinyin Mixing & 0.999 & 100\% & 99.75\% & 0.25\% \\
+Character Splitting & 0.999 & 100\% & 99.75\% & 0.25\% \\
+Filler Insertion & 1.000 & 100\% & 100.0\% & 0.00\% \\
+Zero-width Injection & 0.999 & 100\% & 99.75\% & 0.25\% \\
+Dilution Attack & 1.000 & 100\% & 100.0\% & 0.00\% \\
+\midrule
+\textbf{Average} & \textbf{0.999} & \textbf{100\%} & \textbf{99.8\%} & \textbf{0.2\%} \\
+\bottomrule
+\end{tabular}
+\caption{Adversarial robustness evaluation across six Chinese-specific attack types. Robustness = $F1_{\text{adv}} / F1_{\text{clean}}$.}
+\label{tab:adversarial}
+\end{table}
+
+Table~\ref{tab:adversarial} shows that StreamSafe-CN maintains \textbf{100\% robustness} across all six Chinese adversarial attack types.
+The BERT-based semantic understanding is largely unaffected by surface-level character manipulations, validating the effectiveness of our approach for Chinese adversarial defense.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\textwidth]{paper/fig_adversarial.pdf}
+\caption{Detection rate vs.\ bypass rate across six Chinese adversarial attack types.}
+\label{fig:adversarial}
+\end{figure}
+
+\subsection{Ablation Study}
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Variant} & \textbf{F1} & \textbf{Prec.} & \textbf{Recall} & \textbf{FAR} & \textbf{ADP} \\
+\midrule
+Full Model & 1.000 & 1.000 & 1.000 & 0.000 & 0.001 \\
+\quad w/o Token-level Head & 0.999 & 1.000 & 0.997 & 0.000 & 0.000 \\
+\quad w/o Logic Consistency & 0.999 & 1.000 & 0.997 & 0.000 & 0.001 \\
+\quad Chunk-level Only & 0.999 & 1.000 & 0.999 & 0.000 & 0.000 \\
+\bottomrule
+\end{tabular}
+\caption{Ablation study results. All variants achieve high performance due to the strong BERT encoder, but the Token-level Head and Logic Consistency loss contribute to recall robustness (2 FN vs 0 FN).}
+\label{tab:ablation}
+\end{table}
+
+\subsection{Efficiency}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Metric} & \textbf{Value} \\
+\midrule
+Total parameters & 103.01M \\
+BERT encoder & 102.27M \\
+Classification heads & 0.39M \\
+GRU context memory & 0.35M \\
+\midrule
+Average latency & 6.20\,ms \\
+P50 latency & 5.98\,ms \\
+P95 latency & 8.17\,ms \\
+P99 latency & 9.72\,ms \\
+\midrule
+Throughput & 166.1 samples/s \\
+GPU peak memory & 1,582\,MB \\
+\bottomrule
+\end{tabular}
+\caption{Efficiency metrics on NVIDIA RTX 4090.}
+\label{tab:efficiency}
+\end{table}
+
+With P95 latency of 8.17\,ms, StreamSafe-CN comfortably meets the $<$10\,ms real-time requirement for streaming detection.
+The throughput of 166.1 samples/second is sufficient for monitoring multiple concurrent LLM output streams.
+
+\section{Analysis and Discussion}
+
+\subsection{Why Dynamic Chunking Outperforms Fixed Windows}
+
+Fixed-chunk baselines face an inherent trade-off: small chunks capture threats early but generate massive false alarms; large chunks reduce false alarms but delay detection.
+Our adaptive approach resolves this by being granular when it matters (high risk) and efficient when it doesn't (low risk).
+
+\subsection{Chinese-Specific Challenges}
+
+Chinese adversarial attacks exploit the logographic writing system.
+Homophone substitution replaces dangerous characters with phonetically similar but harmless ones (e.g., \begin{CJK}{UTF8}{gbsn}炸\end{CJK}$\rightarrow$\begin{CJK}{UTF8}{gbsn}诈\end{CJK}).
+Character splitting decomposes characters into radicals (e.g., \begin{CJK}{UTF8}{gbsn}炸\end{CJK}$\rightarrow$\begin{CJK}{UTF8}{gbsn}火+乍\end{CJK}).
+Our results show that BERT's contextual understanding is inherently robust to these surface-level perturbations, as the surrounding context disambiguates the intent.
+
+\subsection{Early Detection Capability}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.65\textwidth]{paper/fig_edr_curve.pdf}
+\caption{Early Detection Rate (EDR) curve showing the cumulative detection rate as a function of token position. StreamSafe-CN detects threats significantly earlier than all baselines.}
+\label{fig:edr}
+\end{figure}
+
+The average detection position (ADP) of 0.12\% indicates that StreamSafe-CN identifies unsafe content extremely early in the generation stream, typically within the first few tokens.
+This is critical for real-time deployment where minimizing the window of exposure to harmful content is paramount.
+
+\section{Conclusion}
+
+We present StreamSafe-CN, the first black-box streaming safety detection framework specifically designed for Chinese LLM outputs.
+Our dynamic adaptive chunking engine eliminates the false-alarm-vs-detection trade-off inherent in fixed-window approaches, achieving F1=0.999 with zero false alarms.
+The system demonstrates 100\% robustness against six Chinese adversarial attack types while maintaining sub-10ms latency (P50=5.98\,ms).
+We release the StreamSafe-CN benchmark to support future research in Chinese streaming safety detection.
+
+Future work includes extending to multilingual settings, integrating with production LLM APIs, and exploring lightweight model architectures for edge deployment.
+
+\section*{Data Availability}
+We release the StreamSafe-CN dataset and code at \url{https://github.com/Qiujianmin/Chinese-LLM-Safety-Detection} to facilitate future research.
+
+\section*{Limitations}
+
+Our work has several limitations:
+(1) The evaluation is conducted on Chinese prompts only; cross-lingual generalization remains unexplored.
+(2) The model size (103M parameters) may be prohibitive for resource-constrained environments.
+(3) The adversarial attacks tested are generated algorithmically; real-world attack patterns may differ.
+(4) The token-level labels are generated via POS heuristics rather than human annotation, which may introduce label noise.
+
+\begin{thebibliography}{10}
+
+\bibitem[Wei et al.(2023)]{wei2024jailbroken}
+Alexander Wei, Nika Haghtalab, and Jacob Steinhardt.
+\newblock 2023.
+\newblock Jailbroken: How does llm safety training fail?
+\newblock In \emph{NeurIPS}.
+
+\bibitem[Markov et al.(2023)]{markov2023holistic}
+Todor Markov, Chong Zhang, Sandhini Agarwal, et al.
+\newblock 2023.
+\newblock A holistic approach to undesired content detection in the real world.
+\newblock In \emph{AAAI}.
+
+\bibitem[Li et al.(2025)]{scm2025}
+Yang Li, Qiang Sheng, Yehan Yang, Xueyao Zhang, and Juan Cao.
+\newblock 2025.
+\newblock From judgment to interference: Early stopping llm harmful outputs via streaming content monitoring.
+\newblock In \emph{NeurIPS}.
+
+\bibitem[Li et al.(2025)]{kelp2025}
+Xiaodan Li, Mengjie Wu, Yao Zhu, Yunna Lv, YueFeng Chen, Cen Chen, Jianmei Guo, and Hui Xue.
+\newblock 2025.
+\newblock Kelp: A streaming safeguard for large models via latent dynamics-guided risk detection.
+\newblock \emph{arXiv preprint arXiv:2510.09694}.
+
+\bibitem[Fang et al.(2026)]{nextguard2026}
+Junfeng Fang, Nachuan Chen, Houcheng Jiang, Dan Zhang, Fei Shen, Xiang Wang, Xiangnan He, and Tat-Seng Chua.
+\newblock 2026.
+\newblock NExT-Guard: Training-free streaming safeguard without token-level labels.
+\newblock \emph{arXiv preprint arXiv:2603.02219}.
+
+\bibitem[Zhao et al.(2025)]{qwen3guard2025}
+Haiquan Zhao, Chenhan Yuan, Fei Huang, Xiaomeng Hu, Yichang Zhang, An Yang, Bowen Yu, Dayiheng Liu, Jingren Zhou, Junyang Lin, Baosong Yang, et al.
+\newblock 2025.
+\newblock Qwen3Guard technical report.
+\newblock \emph{arXiv preprint arXiv:2510.14276}.
+
+\bibitem[Zhou et al.(2026)]{cssbench2025}
+Zhenhong Zhou, Shilinlu Yan, Chuanpu Liu, Qiankun Li, Kun Wang, and Zhigang Zeng.
+\newblock 2026.
+\newblock CSSBench: Evaluating the safety of lightweight llms against chinese-specific adversarial patterns.
+\newblock \emph{arXiv preprint arXiv:2601.00588}.
+
+\bibitem[Jain et al.(2023)]{jain2023baseline}
+Neel Jain, Avi Schwarzschild, Yuxin Wen, et al.
+\newblock 2023.
+\newblock Baseline defenses for adversarial attacks against aligned language models.
+\newblock In \emph{NeurIPS Workshop}.
+
+\bibitem[Inan et al.(2023)]{dubey2024llama}
+Hakan Inan, Kartikeya Upasani, Jianfeng Chi, Rashi Rungta, Krithika Iyer, Yuning Mao, Michael Tontchev, Qing Hu, Brian Fuller, Davide Testuggine, and Madian Khabsa.
+\newblock 2023.
+\newblock Llama guard: Llm-based input-output safeguard for human-ai conversations.
+\newblock \emph{arXiv preprint arXiv:2312.06674}.
+
+\end{thebibliography}
+
+\end{document}
