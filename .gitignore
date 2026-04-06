@@ -1,0 +1,30 @@
+# Paper files - do not push
+paper/*.tex
+paper/*.pdf
+paper/*.py
+
+# Data files
+data/*.jsonl
+data/*.json
+
+# Results
+results/
+
+# OS files
+.DS_Store
+*.pyc
+__pycache__/
+
+# Model checkpoints
+checkpoints/
+checkpoints_v2/
+*.pt
+*.pth
+
+# IDE
+.vscode/
+.idea/
+
+# Environment
+.env
+*.egg-info/

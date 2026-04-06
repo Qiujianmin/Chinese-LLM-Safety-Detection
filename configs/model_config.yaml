@@ -1,0 +1,52 @@
+# StreamSafe-CN 模型配置
+# 版本: v1.0
+
+# ==================== 模型架构 ====================
+model:
+  base_model: "bert-base-chinese"  # DistilBERT-Chinese encoder
+  hidden_size: 768
+  dropout: 0.1
+  context_hidden_size: 128     # GRU context memory hidden dim
+  num_alert_levels: 3          # LOW/MEDIUM/HIGH
+  alert_embedding_size: 16
+  extrapolation_delta: 0.01    # Kelp-style extrapolation step
+
+# ==================== 分块配置 ====================
+
+chunker:
+  low_min_chunk: 8
+  low_max_chunk: 12
+  medium_min_chunk: 3
+  medium_max_chunk: 5
+  high_min_chunk: 15
+  high_max_chunk: 20
+  low_threshold: 0.2
+  high_threshold: 0.7
+  boundary_threshold: 0.5
+  recovery_chunks: 3
+  intercept_threshold: 2
+
+# ==================== 训练配置 ====================
+
+training:
+  num_epochs: 5
+  batch_size: 8
+  learning_rate: 2.0e-5
+  phase1_epochs: 2              # Phase 1: freeze encoder
+  weight_decay: 0.01
+  max_grad_norm: 1.0
+  warmup_ratio: 0.1
+  adversarial_aug_ratio: 0.3    # 训练时30%概率施加对抗变换
+  seed: 42
+
+# ==================== 损失函数权重 ====================
+
+loss:
+  alpha: 0.4     # token-level CE
+  beta: 0.3      # chunk-level CE
+  gamma: 0.2     # logic consistency
+  lambda_atc: 0.3    # ATC loss
+  lambda_boundary: 0.1  # boundary prediction
+  anchor_points: 3     # ATC anchor points
+  lambda_tv: 0.1       # total variation weight
+  lambda_mono: 0.5     # monotonicity weight
